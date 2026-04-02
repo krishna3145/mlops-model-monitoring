@@ -1,0 +1,139 @@
+"""
+src/training/train.py
+MLOps training pipeline with MLflow and Weights & Biases tracking
+Mirrors McKesson production MLOps lifecycle
+"""
+import mlflow
+import mlflow.sklearn
+import wandb
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import roc_auc_score, classification_report
+from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+def generate_fraud_data(n_samples: int = 10000) -> pd.DataFrame:
+    """Generate synthetic financial transaction data for fraud detection"""
+    np.random.seed(42)
+    data = pd.DataFrame({
+        "amount": np.random.exponential(500, n_samples),
+        "transaction_hour": np.random.randint(0, 24, n_samples),
+        "merchant_risk_score": np.random.uniform(0, 1, n_samples),
+        "account_age_days": np.random.randint(1, 3650, n_samples),
+        "txn_velocity_24h": np.random.poisson(3, n_samples),
+        "is_international": np.random.binomial(1, 0.2, n_samples),
+        "is_fraud": np.random.binomial(1, 0.02, n_samples),
+    })
+    return data
+
+
+def train_model(
+    model_name: str = "xgboost",
+    experiment_name: str = "fraud-detection",
+    use_wandb: bool = True
+):
+    """
+    Train fraud detection model with full MLOps tracking
+    - MLflow: experiment tracking, model registry, artifact storage
+    - W&B: real-time metrics, hyperparameter tracking, model comparison
+    """
+    # Load data
+    df = generate_fraud_data()
+    X = df.drop("is_fraud", axis=1)
+    y = df["is_fraud"]
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    # Scale features
+    scaler = StandardScaler()
+    X_train_scaled = scaler.fit_transform(X_train)
+    X_test_scaled = scaler.transform(X_test)
+
+    # Model config
+    params = {
+        "xgboost": {
+            "n_estimators": 200,
+            "max_depth": 6,
+            "learning_rate": 0.1,
+            "scale_pos_weight": 49,
+            "eval_metric": "auc",
+            "random_state": 42,
+        },
+        "lightgbm": {
+            "n_estimators": 200,
+            "max_depth": 6,
+            "learning_rate": 0.1,
+            "scale_pos_weight": 49,
+            "random_state": 42,
+        }
+    }[model_name]
+
+    # Init W&B
+    if use_wandb:
+        wandb.init(
+            project="fraud-detection-mlops",
+            name=f"{model_name}-run",
+            config=params,
+            tags=["fraud", "classification", model_name]
+        )
+
+    # MLflow tracking
+    mlflow.set_experiment(experiment_name)
+    with mlflow.start_run(run_name=f"{model_name}-training"):
+
+        # Train
+        model = XGBClassifier(**params) if model_name == "xgboost" else LGBMClassifier(**params)
+        model.fit(
+            X_train_scaled, y_train,
+            eval_set=[(X_test_scaled, y_test)],
+            verbose=False
+        )
+
+        # Evaluate
+        y_pred_proba = model.predict_proba(X_test_scaled)[:, 1]
+        y_pred = (y_pred_proba > 0.5).astype(int)
+        auc = roc_auc_score(y_test, y_pred_proba)
+        report = classification_report(y_test, y_pred, output_dict=True)
+
+        # Log to MLflow
+        mlflow.log_params(params)
+        mlflow.log_metric("auc_roc", auc)
+        mlflow.log_metric("precision", report["1"]["precision"])
+        mlflow.log_metric("recall", report["1"]["recall"])
+        mlflow.log_metric("f1", report["1"]["f1-score"])
+        mlflow.sklearn.log_model(model, "model")
+
+        # Log to W&B
+        if use_wandb:
+            wandb.log({
+                "auc_roc": auc,
+                "precision": report["1"]["precision"],
+                "recall": report["1"]["recall"],
+                "f1": report["1"]["f1-score"],
+            })
+
+        print(f"Model: {model_name}")
+        print(f"AUC-ROC: {auc:.4f}")
+        print(f"Classification Report:\n{classification_report(y_test, y_pred)}")
+
+        if use_wandb:
+            wandb.finish()
+
+        return model, auc
+
+
+if __name__ == "__main__":
+    print("Training XGBoost...")
+    xgb_model, xgb_auc = train_model("xgboost", use_wandb=False)
+
+    print("\nTraining LightGBM...")
+    lgbm_model, lgbm_auc = train_model("lightgbm", use_wandb=False)
+
+    print(f"\nResults: XGBoost AUC={xgb_auc:.4f} | LightGBM AUC={lgbm_auc:.4f}")
